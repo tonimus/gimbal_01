@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Gimbal zones</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#101418;color:#fff;font-family:-apple-system,system-ui,sans-serif}
+body{display:flex;flex-direction:column;padding:8px;gap:8px}
+button{font:inherit;font-size:16px;border:0;border-radius:10px;background:#2b333d;color:#fff;padding:10px 12px;cursor:pointer;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+header,.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+#dot{width:14px;height:14px;border-radius:50%;background:#e5484d}
+#dot.ok{background:#30a46c}#dot.wait{background:#f5a623}
+#status{flex:1;font-size:14px;min-width:90px}
+#zones{flex:1;display:grid;gap:8px;grid-template-columns:repeat(5,1fr);min-height:80px}
+@media (orientation:portrait){#zones{grid-template-columns:1fr;grid-auto-rows:1fr;min-height:340px}}
+#zones button{font-size:18px;font-weight:600;min-height:60px;padding:4px}
+#zones button small{display:block;font-weight:400;opacity:.7;font-size:13px}
+#zones button.moving{background:#b26a00}
+#zones button.there{background:#1f8a54}
+#cal{background:#1a2027;border-radius:10px;padding:8px}
+[hidden]{display:none!important}
+#framed{background:#ffe9a8;color:#000;padding:8px;margin:0;border-radius:8px}
+#log{height:100px;overflow:auto;font:11px ui-monospace,monospace;white-space:pre;background:#000;padding:6px;border-radius:8px}
+details{font-size:14px}
+</style>
+</head>
+<body>
+<p id="framed" hidden>This is a preview window, which blocks Bluetooth. Open the page at its own web address in a Bluetooth browser.</p>
+<header>
+  <span id="dot"></span><span id="status">Not connected</span>
+  <button id="connect">Connect</button><button id="calBtn">Calibrate</button>
+</header>
+<div id="zones"></div>
+<div id="cal" hidden>
+  <div id="calName">Tap a zone, then adjust it.</div>
+  <div class="row">
+    <button data-pan="-5">&#9664; 5&deg;</button><button data-pan="-1">&#9664; 1&deg;</button>
+    <button data-pan="1">1&deg; &#9654;</button><button data-pan="5">5&deg; &#9654;</button>
+    <button id="saveZone">Save zone</button>
+  </div>
+  <div class="row">
+    <span>Tilt <b id="tiltVal"></b></span><button data-tilt="-1">&minus;1&deg;</button><button data-tilt="1">+1&deg;</button>
+    <label><input type="checkbox" id="inv"> Reverse left/right</label>
+    <button id="reset">Reset all</button>
+  </div>
+</div>
+<details><summary>Log</summary><div id="log"></div><button id="share">Copy log</button></details>
+<script>
+const $=id=>document.getElementById(id);
+const NAMES=['Left goal','Left middle','Centre','Right middle','Right goal'];
+const DEFAULTS={angles:[-45,-25,0,25,45],tilt:0,inv:false};
+const KEY='gimbal-zones-v1';
+let cfg=structuredClone(DEFAULTS);
+try{const s=JSON.parse(localStorage.getItem(KEY));if(s&&s.angles&&s.angles.length===5)cfg={...cfg,...s}}catch(e){}
+function store(){try{localStorage.setItem(KEY,JSON.stringify(cfg));return true}catch(e){log('Could not save: '+e.message);return false}}
+
+const hex=a=>Array.from(a,b=>b.toString(16).padStart(2,'0').toUpperCase()).join(' ');
+function checksum(f){let v=0;for(let i=1;i<f.length-1;i++)v^=f[i];return (v+f[3])&255}
+function angleFrame(yaw,pitch,speed){
+  const slot=d=>BigInt(Math.round(d*5)&0x7FFE);
+  let w=BigInt(speed&0xFFFF)|(slot(pitch)<<17n)|(slot(yaw)<<49n);
+  const f=[0x48,13,2];for(let i=0;i<8;i++)f.push(Number((w>>BigInt(8*i))&255n));
+  f.push(0,0);f[12]=checksum(f);return f;
+}
+const wrap=f=>[1,9,f.length,...f];
+
+const lines=[];
+function log(m){lines.push(new Date().toTimeString().slice(0,8)+'  '+m);if(lines.length>500)lines.shift();$('log').textContent=lines.join('\n');$('log').scrollTop=1e9}
+
+let dev=null,tx=null,chain=Promise.resolve(),active=null,draft=null,reported=null,lastRx=0,retrying=false;
+function status(text,cls){$('status').textContent=text;$('dot').className=cls||''}
+function send(frame){
+  const target=tx;if(!target)return;
+  chain=chain.then(async()=>{
+    const d=new Uint8Array(frame);
+    if(target.properties.writeWithoutResponse)await target.writeValueWithoutResponse(d);else await target.writeValueWithResponse(d);
+    log('TX '+hex(frame));
+  }).catch(e=>log('Write error: '+e.message));
+}
+const wanted=()=>draft!==null?draft:cfg.angles[active];
+const clamp=(v,m)=>Math.max(-m,Math.min(m,v));
+function aim(){
+  if(active===null)return;
+  send(wrap(angleFrame(wanted()*(cfg.inv?-1:1),cfg.tilt,6000)));
+}
+function paint(){
+  [...$('zones').children].forEach((b,i)=>{
+    const on=i===active;
+    const there=on&&reported!==null&&Math.abs(reported-wanted())<1.2;
+    b.className=on?(there?'there':'moving'):'';
+    b.lastChild.textContent=(on&&draft!==null?draft+'° (not saved)':cfg.angles[i]+'°');
+  });
+  $('calName').textContent=active===null?'Tap a zone, then adjust it.':'Adjusting: '+NAMES[active];
+  $('tiltVal').textContent=cfg.tilt+'°';
+  if(tx)status(dev.name+(reported===null?'':'  ·  pan '+reported.toFixed(1)+'°'),'ok');
+}
+function go(i){
+  if(!tx){status('Not connected: tap Connect','');return}
+  active=i;draft=null;log('Zone '+NAMES[i]+' '+cfg.angles[i]);aim();paint();
+}
+NAMES.forEach((n,i)=>{
+  const b=document.createElement('button');b.append(n,document.createElement('small'));b.onclick=()=>go(i);$('zones').appendChild(b);
+});
+document.querySelectorAll('[data-pan]').forEach(b=>b.onclick=()=>{
+  if(active===null||!tx)return;
+  draft=clamp(wanted()+Number(b.dataset.pan),60);aim();paint();
+});
+document.querySelectorAll('[data-tilt]').forEach(b=>b.onclick=()=>{cfg.tilt=clamp(cfg.tilt+Number(b.dataset.tilt),30);store();aim();paint()});
+$('saveZone').onclick=()=>{
+  if(active===null||draft===null)return;
+  cfg.angles[active]=draft;draft=null;if(store())log('Saved '+NAMES[active]+' '+cfg.angles[active]);paint();
+};
+$('inv').checked=cfg.inv;
+$('inv').onchange=()=>{cfg.inv=$('inv').checked;reported=null;store();aim();paint()};
+$('reset').onclick=()=>{if(!confirm('Reset all zone angles and tilt?'))return;cfg=structuredClone(DEFAULTS);draft=null;$('inv').checked=false;store();paint()};
+$('calBtn').onclick=()=>{$('cal').hidden=!$('cal').hidden;if($('cal').hidden){draft=null;paint()}};
+
+function onData(e){
+  const v=e.target.value;
+  if(v.byteLength>=14&&v.getUint8(0)===2&&v.getUint8(1)===8&&v.getUint8(3)===0x84&&v.getUint8(5)===1){
+    reported=v.getInt16(10,true)/10*(cfg.inv?-1:1);lastRx=Date.now();paint();
+  }
+}
+async function open(){
+  const server=await dev.gatt.connect();
+  const service=await server.getPrimaryService(0xFFE0);
+  const rx=await service.getCharacteristic(0xFFE2);
+  await rx.startNotifications();
+  rx.addEventListener('characteristicvaluechanged',onData);
+  tx=await service.getCharacteristic(0xFFE1);
+  lastRx=Date.now();
+  send([0x48,4,0,4]);send(wrap([0x48,4,0,4]));
+  log('Connected to '+dev.name);paint();
+}
+async function lost(){
+  tx=null;reported=null;active=null;draft=null;paint();log('Disconnected');
+  if(retrying)return;retrying=true;
+  const mine=dev;
+  for(let n=1;n<=15&&dev===mine&&!tx;n++){
+    status('Reconnecting ('+n+')','wait');
+    await new Promise(r=>setTimeout(r,2000));
+    try{await open()}catch(e){log('Retry failed: '+e.message)}
+  }
+  retrying=false;if(!tx)status('Disconnected: tap Connect','');
+}
+$('connect').onclick=async()=>{
+  if(!navigator.bluetooth){status('This browser has no Bluetooth support. Use Bluefy.','');return}
+  try{
+    const picked=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[0xFFE0]});
+    if(dev&&dev!==picked){dev.removeEventListener('gattserverdisconnected',lost);if(dev.gatt.connected)dev.gatt.disconnect()}
+    tx=null;dev=picked;
+    dev.removeEventListener('gattserverdisconnected',lost);
+    dev.addEventListener('gattserverdisconnected',lost);
+    status('Connecting','wait');await open();
+  }catch(e){status('Connect failed','');log('Connect failed: '+e.message)}
+};
+setInterval(()=>{if(tx&&Date.now()-lastRx>3000){reported=null;paint();status('No replies from gimbal','wait')}},1000);
+$('share').onclick=()=>navigator.clipboard.writeText(lines.join('\n')).then(()=>log('Log copied'),e=>log('Copy failed: '+e.message));
+if(window.self!==window.top)$('framed').hidden=false;
+paint();
+</script>
+</body>
+</html>
